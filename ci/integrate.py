@@ -9,7 +9,8 @@ import os
 import subprocess
 import sys
 import tomllib
-from collections.abc import Sequence, Set
+from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,8 +37,8 @@ def run(
         cwd=cwd,
         input=input_text,
         text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        capture_output=True,
+        check=False,
     )
     if check and res.returncode != 0:
         msg = f"Command failed ({res.returncode}): {' '.join(cmd)}"
@@ -55,6 +56,7 @@ def ref_exists(repo: Path, ref: str) -> bool:
         cwd=repo,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        check=False,
     )
     return res.returncode == 0
 
@@ -65,6 +67,7 @@ def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
         cwd=repo,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        check=False,
     )
     return res.returncode == 0
 
@@ -85,14 +88,14 @@ def load_config(path: Path) -> Config:
     def str_list(key: str, default: Sequence[str] = ()) -> tuple[str, ...]:
         raw = data.get(key, list(default))
         if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
-            raise RuntimeError(f"Config '{key}' in {path} must be a list of strings")
+            raise TypeError(f"Config '{key}' in {path} must be a list of strings")
         return tuple(raw)
 
     base_ref = data.get("base_ref", "upstream/base")
     integration = data.get("integration_branch", "lab/integration")
     remote = data.get("remote", "origin")
     if not isinstance(base_ref, str) or not isinstance(integration, str) or not isinstance(remote, str):
-        raise RuntimeError(f"Invalid string config in {path}")
+        raise TypeError(f"Invalid string config in {path}")
 
     return Config(
         base_ref=base_ref,
@@ -108,7 +111,7 @@ def discover_branches(
     repo: Path,
     cfg: Config,
     *,
-    skip: Set[str] = frozenset(),
+    skip: AbstractSet[str] = frozenset(),
 ) -> list[str]:
     raw_refs = run(
         [
@@ -180,7 +183,7 @@ def weave_in_memory(
     *,
     apply_ref: bool,
     extra_branches: Sequence[str] = (),
-    skip: Set[str] = frozenset(),
+    skip: AbstractSet[str] = frozenset(),
 ) -> tuple[str, list[str]]:
     ensure_local_branch(repo, cfg.base_ref, cfg.remote)
     discovered = discover_branches(repo, cfg, skip=skip)
