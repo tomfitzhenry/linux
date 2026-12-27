@@ -1,22 +1,5 @@
 {
   "nodes": {
-    "git-loom-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1794769547,
-        "narHash": "sha256-+WJPksWVIpT9AdPLkUwiksxICj+1Ef5USMg91/xJzKg=",
-        "owner": "narnaud",
-        "repo": "git-loom",
-        "rev": "de8477d69a87c6b09dd0fbbb8e757bee72bec02f",
-        "type": "github"
-      },
-      "original": {
-        "owner": "narnaud",
-        "ref": "v1.1.0",
-        "repo": "git-loom",
-        "type": "github"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1789998861,
@@ -35,7 +18,6 @@
     },
     "root": {
       "inputs": {
-        "git-loom-src": "git-loom-src",
         "nixpkgs": "nixpkgs"
       }
     }
