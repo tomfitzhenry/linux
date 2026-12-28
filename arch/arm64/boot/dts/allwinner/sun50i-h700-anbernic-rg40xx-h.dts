@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Copyright (C) 2026 Tom Fitzhenry <tom@tom-fitzhenry.me.uk>
+ */
+
+#include "sun50i-h700-anbernic-rg35xx-h.dts"
+
+/ {
+	model = "Anbernic RG40XX H";
+	compatible = "anbernic,rg40xx-h", "allwinner,sun50i-h700";
+
+	aliases {
+		rtc0 = &pcf8563;
+		rtc1 = &rtc;
+		serial1 = &uart5;
+	};
+
+	leds {
+		led-rgb {
+			function = LED_FUNCTION_KBD_BACKLIGHT;
+			color = <LED_COLOR_ID_RGB>;
+			gpios = <&pio 8 7 GPIO_ACTIVE_HIGH>; /* PI7 */
+		};
+	};
+};
+
+/*
+ * All four joystick axes are inverted on the RG40XX-H.  ABS_X and ABS_RY
+ * already inherit <4096 0> from the RG35XX-H, so only ABS_Y and ABS_RX
+ * need overriding here.
+ */
+&{/adc-joystick/axis@1} {
+	abs-range = <4096 0>;
+};
+
+&{/adc-joystick/axis@2} {
+	abs-range = <4096 0>;
+};
+
+&r_i2c {
+	pcf8563: rtc@51 {
+		compatible = "nxp,pcf8563";
+		reg = <0x51>;
+	};
+};
+
+/* PI7 drives the RGB LED on the RG40XX-H instead of vcc5v0-usb. */
+&reg_vcc5v0_usb {
+	status = "disabled";
+};
+
+&uart5 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart5_ph_pins>;
+	status = "okay";
+};
+
+&usbphy {
+	/delete-property/ usb1_vbus-supply;
+};
