@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Copyright (c) 2026 Tom Fitzhenry <tom@tom-fitzhenry.me.uk>
+ */
+
+#include "mstar-v7.dtsi"
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&imi {
+	reg = <0xa0000000 0x18000>;
+};
+
+&pmu {
+	status = "disabled";
+};
+
+&soc {
+	dma-ranges = <0x0 0x20000000 0x04000000>;
+};
+
+&riu {
+	timer@6040 {
+		compatible = "mstar,msc313e-timer";
+		reg = <0x6040 0x40>;
+		clocks = <&xtal_div2>;
+		interrupts-extended = <&intc_fiq GIC_SPI 0 IRQ_TYPE_LEVEL_HIGH>;
+	};
+};
