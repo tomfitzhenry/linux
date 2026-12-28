@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * Copyright (c) 2026 Tom Fitzhenry <tom@tom-fitzhenry.me.uk>
+ */
+
+/dts-v1/;
+
+#include "mstar-infinity6b0-ssc335.dtsi"
+
+/ {
+	model = "TP-Link Tapo C212 v2";
+	compatible = "tplink,tapo-c212-v2", "mstar,infinity6b0";
+
+	aliases {
+		serial0 = &pm_uart;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+};
+
+&pm_uart {
+	status = "okay";
+};
