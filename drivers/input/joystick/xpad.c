@@ -27,15 +27,24 @@
  *  - Pekka Pöyry (quantus) - Xbox One controller reverse-engineering
  */
 
+#include <kunit/visibility.h>
+#include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/build_bug.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/input.h>
+#include <linux/minmax.h>
 #include <linux/rcupdate.h>
 #include <linux/slab.h>
 #include <linux/stat.h>
 #include <linux/module.h>
+#include <linux/unaligned.h>
 #include <linux/usb/input.h>
 #include <linux/usb/quirks.h>
+#include <linux/uuid.h>
+
+#include "xpad-gip.h"
 
 #define XPAD_PKT_LEN 64
 
@@ -611,21 +620,9 @@ struct xboxone_init_packet {
  * - https://github.com/xpadneo/gip-dissector/blob/main/src/gip-dissector.lua
  * - https://github.com/medusalix/xone/blob/master/bus/protocol.c
  */
-#define GIP_CMD_ACK      0x01
-#define GIP_CMD_ANNOUNCE 0x02
-#define GIP_CMD_IDENTIFY 0x04
-#define GIP_CMD_POWER    0x05
-#define GIP_CMD_AUTHENTICATE 0x06
-#define GIP_CMD_VIRTUAL_KEY  0x07
-#define GIP_CMD_RUMBLE   0x09
-#define GIP_CMD_LED      0x0a
-#define GIP_CMD_FIRMWARE 0x0c
-#define GIP_CMD_INPUT    0x20
-
-#define GIP_SEQ0 0x00
-
-#define GIP_OPT_ACK      0x10
-#define GIP_OPT_INTERNAL 0x20
+#define GIP_CMD_CLASS_MASK GENMASK(7, 5)
+#define GIP_FRAG_MATCH_FLAGS (GIP_OPT_INTERNAL | GIP_OPT_CLIENT_MASK)
+#define XPADONE_IDENTIFY_TIMEOUT_MS 500
 
 /*
  * length of the command payload encoded with
@@ -796,6 +793,13 @@ struct usb_xpad {
 	int pad_nr;			/* the order x360 pads were attached */
 	const char *name;		/* name of the device */
 	struct work_struct work;	/* init/remove device from callback */
+	struct mutex identify_lock;	/* serializes async GIP IDENTIFY */
+	struct delayed_work identify_work;
+	struct xpad_gip_rx_frag gip_frag;
+	struct xpad_gip_meta gip_meta;
+	bool gip_identifying;
+	bool gip_identify_cancelled;
+	bool gip_meta_valid;
 	time64_t mode_btn_down_ts;
 	bool delay_init;		/* init packets should be delayed */
 	bool delayed_init_done;
@@ -805,6 +809,8 @@ static int xpad_init_input(struct usb_xpad *xpad);
 static void xpad_deinit_input(struct usb_xpad *xpad);
 static int xpad_start_input(struct usb_xpad *xpad);
 static void xpadone_ack_mode_report(struct usb_xpad *xpad, u8 seq_num);
+static void xpadone_identify_process_packet(struct usb_xpad *xpad,
+					    const u8 *data, u32 len);
 static void xpad360w_poweroff_controller(struct usb_xpad *xpad);
 
 /*
@@ -1056,6 +1062,11 @@ static void xpadone_process_packet(struct usb_xpad *xpad, u16 cmd, unsigned char
 	struct input_dev *dev = xpad->dev;
 	bool do_sync = false;
 
+	if (READ_ONCE(xpad->gip_identifying)) {
+		xpadone_identify_process_packet(xpad, data, len);
+		return;
+	}
+
 	/* the xbox button has its own special report */
 	if (data[0] == GIP_CMD_VIRTUAL_KEY) {
 		/*
@@ -1257,6 +1268,8 @@ static void xpad_irq_in(struct urb *urb)
 		break;
 	case XTYPE_XBOXONE:
 		xpadone_process_packet(xpad, 0, xpad->idata, urb->actual_length);
+		if (READ_ONCE(xpad->gip_identifying) && xpad->gip_meta_valid)
+			return;
 		break;
 	default:
 		xpad_process_packet(xpad, 0, xpad->idata);
@@ -1275,6 +1288,9 @@ static bool xpad_prepare_next_init_packet(struct usb_xpad *xpad)
 	const struct xboxone_init_packet *init_packet;
 
 	if (xpad->xtype != XTYPE_XBOXONE)
+		return false;
+
+	if (READ_ONCE(xpad->gip_identifying))
 		return false;
 
 	/*
@@ -2061,6 +2077,473 @@ err_free_input:
 	return error;
 }
 
+/* [MS-GIPUSB] section 2.2.2 (MetadataHeader) */
+struct xpad_gip_meta_hdr {
+	__le16 hdr_size;
+	u8 reserved[12];
+	__le16 total_size;
+} __packed;
+static_assert(sizeof(struct xpad_gip_meta_hdr) == 16);
+
+/*
+ * [MS-GIPUSB] section 2.2.2 (DeviceMetadata). Keep only fields up through
+ * interfaces_off so v1.0 headers fit.
+ */
+struct xpad_gip_dev_meta_hdr {
+	__le16 size;
+	u8 reserved1[8];
+	__le16 pref_types_off;
+	__le16 interfaces_off;
+} __packed;
+static_assert(sizeof(struct xpad_gip_dev_meta_hdr) == 14);
+
+static const guid_t gip_guid_share =
+	GUID_INIT(0xecddd2fe, 0xd387, 0x4294,
+		  0xbd, 0x96, 0x1a, 0x71, 0x2e, 0x3d, 0xc7, 0x7d);
+
+static const guid_t gip_guid_dli =
+	GUID_INIT(0x87f2e56b, 0xc3bb, 0x49b1,
+		  0x82, 0x65, 0xff, 0xff, 0xf3, 0x77, 0x99, 0xee);
+
+static int xpad_gip_decode_varint(const u8 *buf, size_t len, u32 *val)
+{
+	u32 v = 0;
+	size_t i;
+
+	for (i = 0; i < min_t(size_t, len, 4); i++) {
+		u8 b = buf[i];
+
+		v |= (u32)(b & 0x7f) << (7 * i);
+		if (!(b & 0x80)) {
+			*val = v;
+			return i + 1;
+		}
+	}
+
+	return -EINVAL;
+}
+
+VISIBLE_IF_KUNIT int xpad_gip_next_frame(const u8 *buf, size_t len, size_t *pos,
+					 struct xpad_gip_frame *frame)
+{
+	u32 payload_len, tlo = 0;
+	u8 msg_type, flags, seq;
+	size_t cur;
+	int var_len;
+
+	if (*pos > len)
+		return -EINVAL;
+
+	if (*pos == len)
+		return 0;
+
+	if (len - *pos < GIP_HDR_LEN)
+		return -EINVAL;
+
+	cur = *pos;
+	msg_type = buf[cur];
+	flags = buf[cur + 1];
+	seq = buf[cur + 2];
+	cur += 3;
+
+	var_len = xpad_gip_decode_varint(buf + cur, len - cur, &payload_len);
+	if (var_len < 0)
+		return -EINVAL;
+	cur += var_len;
+
+	if (flags & GIP_OPT_FRAGMENT) {
+		var_len = xpad_gip_decode_varint(buf + cur, len - cur, &tlo);
+		if (var_len < 0)
+			return -EINVAL;
+		cur += var_len;
+	}
+
+	if (payload_len > len - cur)
+		return -EINVAL;
+
+	frame->msg_type = msg_type;
+	frame->flags = flags;
+	frame->seq = seq;
+	frame->tlo = tlo;
+	frame->payload = payload_len ? buf + cur : NULL;
+	frame->payload_len = payload_len;
+
+	*pos = cur + payload_len;
+	return 1;
+}
+EXPORT_SYMBOL_IF_KUNIT(xpad_gip_next_frame);
+
+static void xpad_gip_reset_rx_frag(struct xpad_gip_rx_frag *frag)
+{
+	frag->active = false;
+	frag->msg_type = 0;
+	frag->flags = 0;
+	frag->seq = 0;
+	frag->total_len = 0;
+	frag->received = 0;
+}
+
+static void xpad_gip_queue_ack(struct xpad_gip_ack *ack, u8 seq, u8 msg_type,
+			       u8 flags, u32 offset, u32 total_len)
+{
+	ack->send = true;
+	ack->seq = seq;
+	ack->msg_type = msg_type;
+	ack->flags = flags;
+	ack->offset = offset;
+	ack->remaining = total_len - offset;
+}
+
+VISIBLE_IF_KUNIT bool
+xpad_gip_reassemble_fragment(struct xpad_gip_rx_frag *frag,
+			     const struct xpad_gip_frame *frame,
+			     struct xpad_gip_ack *ack, u32 *completed_len)
+{
+	memset(ack, 0, sizeof(*ack));
+
+	if (frame->flags & GIP_OPT_INIT_FRAG) {
+		xpad_gip_reset_rx_frag(frag);
+
+		if (frame->tlo == 0 || frame->tlo > GIP_MAX_RX_SIZE ||
+		    frame->payload_len > frame->tlo)
+			return false;
+
+		if (frame->payload_len)
+			memcpy(frag->buf, frame->payload, frame->payload_len);
+
+		frag->msg_type = frame->msg_type;
+		frag->flags = frame->flags & GIP_FRAG_MATCH_FLAGS;
+		frag->seq = frame->seq;
+		frag->total_len = frame->tlo;
+		frag->received = frame->payload_len;
+		frag->active = true;
+
+		if ((frame->flags & GIP_OPT_ACK) ||
+		    FIELD_GET(GIP_CMD_CLASS_MASK, frame->msg_type) == 0 ||
+		    frame->payload_len == frame->tlo)
+			xpad_gip_queue_ack(ack, frame->seq, frame->msg_type,
+					   frame->flags, frame->payload_len,
+					   frame->tlo);
+
+		if (frame->payload_len == frame->tlo) {
+			*completed_len = frame->tlo;
+			frag->active = false;
+			return true;
+		}
+	} else if (frame->payload_len == 0) {
+		if (frag->active) {
+			if (frame->msg_type != frag->msg_type ||
+			    (frame->flags & GIP_FRAG_MATCH_FLAGS) != frag->flags ||
+			    frame->seq != frag->seq ||
+			    frame->tlo > frag->total_len)
+				xpad_gip_reset_rx_frag(frag);
+			else if (frag->received < frag->total_len)
+				xpad_gip_queue_ack(ack, frame->seq,
+						   frame->msg_type,
+						   frame->flags,
+						   frag->received,
+						   frag->total_len);
+		}
+	} else if (frag->active) {
+		if (frame->msg_type != frag->msg_type ||
+		    (frame->flags & GIP_FRAG_MATCH_FLAGS) != frag->flags ||
+		    frame->seq != frag->seq) {
+			xpad_gip_reset_rx_frag(frag);
+			return false;
+		}
+
+		if (frame->tlo != frag->received) {
+			xpad_gip_queue_ack(ack, frame->seq, frame->msg_type,
+					   frame->flags, frag->received,
+					   frag->total_len);
+			return false;
+		}
+
+		if (frame->payload_len > frag->total_len - frag->received) {
+			xpad_gip_reset_rx_frag(frag);
+			return false;
+		}
+
+		memcpy(frag->buf + frame->tlo, frame->payload,
+		       frame->payload_len);
+		frag->received += frame->payload_len;
+
+		if ((frame->flags & GIP_OPT_ACK) ||
+		    frag->received == frag->total_len)
+			xpad_gip_queue_ack(ack, frame->seq, frame->msg_type,
+					   frame->flags, frag->received,
+					   frag->total_len);
+
+		if (frag->received == frag->total_len) {
+			*completed_len = frag->total_len;
+			frag->active = false;
+			return true;
+		}
+	}
+
+	return false;
+}
+EXPORT_SYMBOL_IF_KUNIT(xpad_gip_reassemble_fragment);
+
+VISIBLE_IF_KUNIT bool xpad_gip_parse_metadata(const u8 *meta, size_t len,
+					      struct xpad_gip_meta *info)
+{
+	struct xpad_gip_meta_hdr hdr;
+	struct xpad_gip_dev_meta_hdr dev_hdr;
+	u16 hdr_size, total_size, dev_size, intf_off;
+	size_t dev_off, cur, end;
+	u8 count, i;
+
+	memset(info, 0, sizeof(*info));
+
+	if (len < sizeof(hdr))
+		return false;
+
+	memcpy(&hdr, meta, sizeof(hdr));
+	hdr_size = le16_to_cpu(hdr.hdr_size);
+	total_size = le16_to_cpu(hdr.total_size);
+
+	if (hdr_size < sizeof(hdr) || hdr_size > len ||
+	    len - hdr_size < sizeof(dev_hdr))
+		return false;
+
+	if (total_size < hdr_size + sizeof(dev_hdr) || total_size > len)
+		return false;
+
+	dev_off = hdr_size;
+	memcpy(&dev_hdr, meta + dev_off, sizeof(dev_hdr));
+	dev_size = le16_to_cpu(dev_hdr.size);
+	intf_off = le16_to_cpu(dev_hdr.interfaces_off);
+
+	if (dev_size < sizeof(dev_hdr) || dev_size > total_size - dev_off)
+		return false;
+
+	if (intf_off) {
+		end = dev_off + dev_size;
+		if (intf_off < sizeof(dev_hdr) || intf_off >= dev_size)
+			return false;
+
+		cur = dev_off + intf_off;
+		count = meta[cur++];
+		if ((size_t)count * sizeof(guid_t) > end - cur)
+			return false;
+
+		for (i = 0; i < count; i++, cur += sizeof(guid_t)) {
+			guid_t guid;
+
+			import_guid(&guid, meta + cur);
+			if (guid_equal(&guid, &gip_guid_share))
+				info->has_share = true;
+			else if (guid_equal(&guid, &gip_guid_dli))
+				info->has_dli = true;
+		}
+	}
+
+	return true;
+}
+EXPORT_SYMBOL_IF_KUNIT(xpad_gip_parse_metadata);
+
+static int xpadone_send_ack(struct usb_xpad *xpad, u8 seq, u8 msg_type,
+			    u8 flags, u32 offset, u16 remaining)
+{
+	struct xpad_output_packet *packet =
+			&xpad->out_packets[XPAD_OUT_CMD_IDX];
+
+	guard(spinlock_irqsave)(&xpad->odata_lock);
+
+	packet->data[0] = GIP_CMD_ACK;
+	packet->data[1] = GIP_OPT_INTERNAL;
+	packet->data[2] = seq;
+	packet->data[3] = GIP_PL_LEN(9);
+	packet->data[4] = 0x00;
+	packet->data[5] = msg_type;
+	packet->data[6] = flags & GIP_FRAG_MATCH_FLAGS;
+	put_unaligned_le32(offset, &packet->data[7]);
+	put_unaligned_le16(remaining, &packet->data[11]);
+	packet->len = GIP_ACK_PKT_LEN;
+	packet->pending = true;
+
+	xpad->last_out_packet = -1;
+	return xpad_try_sending_next_out_packet(xpad);
+}
+
+static int xpadone_send_identify(struct usb_xpad *xpad)
+{
+	struct xpad_output_packet *packet =
+			&xpad->out_packets[XPAD_OUT_CMD_IDX];
+
+	guard(spinlock_irqsave)(&xpad->odata_lock);
+
+	do {
+		xpad->odata_serial++;
+	} while (!xpad->odata_serial);
+
+	packet->data[0] = GIP_CMD_IDENTIFY;
+	packet->data[1] = GIP_OPT_INTERNAL;
+	packet->data[2] = xpad->odata_serial;
+	packet->data[3] = GIP_PL_LEN(0);
+	packet->len = GIP_HDR_LEN;
+	packet->pending = true;
+
+	xpad->last_out_packet = -1;
+	return xpad_try_sending_next_out_packet(xpad);
+}
+
+static void xpadone_identify_process_frame(struct usb_xpad *xpad,
+					   const struct xpad_gip_frame *frame)
+{
+	if (frame->flags & GIP_OPT_CLIENT_MASK)
+		return;
+
+	if (frame->flags & GIP_OPT_FRAGMENT) {
+		struct xpad_gip_ack ack;
+		u32 completed_len = 0;
+		bool done;
+
+		if (!(frame->flags & GIP_OPT_INTERNAL) ||
+		    frame->msg_type != GIP_CMD_IDENTIFY)
+			return;
+
+		done = xpad_gip_reassemble_fragment(&xpad->gip_frag, frame,
+						    &ack, &completed_len);
+		if (ack.send)
+			xpadone_send_ack(xpad, ack.seq, ack.msg_type,
+					 ack.flags, ack.offset, ack.remaining);
+
+		if (done && xpad_gip_parse_metadata(xpad->gip_frag.buf,
+						    completed_len,
+						    &xpad->gip_meta)) {
+			xpad->gip_meta_valid = true;
+			mod_delayed_work(system_wq, &xpad->identify_work, 0);
+		}
+		return;
+	}
+
+	if ((frame->flags & GIP_OPT_ACK) && frame->msg_type != GIP_CMD_ACK)
+		xpadone_send_ack(xpad, frame->seq, frame->msg_type,
+				 frame->flags, frame->payload_len, 0);
+
+	if (!(frame->flags & GIP_OPT_INTERNAL))
+		return;
+
+	if (frame->msg_type == GIP_CMD_IDENTIFY &&
+	    xpad_gip_parse_metadata(frame->payload, frame->payload_len,
+				    &xpad->gip_meta)) {
+		xpad->gip_meta_valid = true;
+		mod_delayed_work(system_wq, &xpad->identify_work, 0);
+		return;
+	}
+
+	if (frame->msg_type == GIP_CMD_ANNOUNCE && !xpad->gip_frag.active)
+		xpadone_send_identify(xpad);
+}
+
+static void xpadone_identify_process_packet(struct usb_xpad *xpad,
+					    const u8 *data, u32 len)
+{
+	struct xpad_gip_frame frame;
+	size_t pos = 0;
+
+	while (!xpad->gip_meta_valid &&
+	       xpad_gip_next_frame(data, len, &pos, &frame) > 0)
+		xpadone_identify_process_frame(xpad, &frame);
+}
+
+static void xpadone_identify_work(struct work_struct *work)
+{
+	struct usb_xpad *xpad = container_of(work, struct usb_xpad,
+					     identify_work.work);
+	int error;
+
+	guard(mutex)(&xpad->identify_lock);
+
+	if (!READ_ONCE(xpad->gip_identifying) || xpad->gip_identify_cancelled)
+		return;
+
+	usb_kill_urb(xpad->irq_in);
+	WRITE_ONCE(xpad->gip_identifying, false);
+
+	kfree(xpad->gip_frag.buf);
+	xpad->gip_frag.buf = NULL;
+	xpad_gip_reset_rx_frag(&xpad->gip_frag);
+
+	if (xpad->gip_meta_valid) {
+		dev_dbg(&xpad->intf->dev,
+			"IDENTIFY metadata: share=%d dli=%d\n",
+			xpad->gip_meta.has_share, xpad->gip_meta.has_dli);
+		if (xpad->gip_meta.has_share)
+			xpad->mapping |= MAP_SHARE_BUTTON;
+		if (xpad->gip_meta.has_dli)
+			xpad->mapping |= MAP_SHARE_OFFSET;
+	} else {
+		dev_dbg(&xpad->intf->dev, "no IDENTIFY metadata received\n");
+	}
+
+	error = xpad_init_input(xpad);
+	if (error)
+		dev_err(&xpad->intf->dev,
+			"unable to init device: %d\n", error);
+}
+
+static void xpadone_cancel_identify(struct usb_xpad *xpad)
+{
+	bool active;
+
+	scoped_guard(mutex, &xpad->identify_lock) {
+		xpad->gip_identify_cancelled = true;
+		active = READ_ONCE(xpad->gip_identifying);
+	}
+
+	if (active)
+		usb_kill_urb(xpad->irq_in);
+
+	cancel_delayed_work_sync(&xpad->identify_work);
+
+	guard(mutex)(&xpad->identify_lock);
+	WRITE_ONCE(xpad->gip_identifying, false);
+	kfree(xpad->gip_frag.buf);
+	xpad->gip_frag.buf = NULL;
+	xpad_gip_reset_rx_frag(&xpad->gip_frag);
+}
+
+static int xpadone_start_identify(struct usb_xpad *xpad)
+{
+	int error;
+
+	guard(mutex)(&xpad->identify_lock);
+
+	xpad->gip_frag.buf = kmalloc(GIP_MAX_RX_SIZE, GFP_KERNEL);
+	if (!xpad->gip_frag.buf)
+		return -ENOMEM;
+
+	xpad_gip_reset_rx_frag(&xpad->gip_frag);
+	memset(&xpad->gip_meta, 0, sizeof(xpad->gip_meta));
+	xpad->gip_meta_valid = false;
+	xpad->gip_identify_cancelled = false;
+	WRITE_ONCE(xpad->gip_identifying, true);
+
+	error = xpadone_send_identify(xpad);
+	if (error)
+		goto err_cleanup;
+
+	error = usb_submit_urb(xpad->irq_in, GFP_KERNEL);
+	if (error) {
+		xpad_stop_output(xpad);
+		error = -EIO;
+		goto err_cleanup;
+	}
+
+	schedule_delayed_work(&xpad->identify_work,
+			      msecs_to_jiffies(XPADONE_IDENTIFY_TIMEOUT_MS));
+	return 0;
+
+err_cleanup:
+	WRITE_ONCE(xpad->gip_identifying, false);
+	kfree(xpad->gip_frag.buf);
+	xpad->gip_frag.buf = NULL;
+	return error;
+}
+
 static int xpad_probe(struct usb_interface *intf, const struct usb_device_id *id)
 {
 	struct usb_device *udev = interface_to_usbdev(intf);
@@ -2106,7 +2589,10 @@ static int xpad_probe(struct usb_interface *intf, const struct usb_device_id *id
 		xpad->delay_init = true;
 
 	xpad->packet_type = PKT_XB;
+	xpad->init_seq = ARRAY_SIZE(xboxone_init_packets);
 	INIT_WORK(&xpad->work, xpad_presence_work);
+	mutex_init(&xpad->identify_lock);
+	INIT_DELAYED_WORK(&xpad->identify_work, xpadone_identify_work);
 
 	if (xpad->xtype == XTYPE_UNKNOWN) {
 		if (intf->cur_altsetting->desc.bInterfaceClass == USB_CLASS_VENDOR_SPEC) {
@@ -2225,6 +2711,13 @@ static int xpad_probe(struct usb_interface *intf, const struct usb_device_id *id
 		 * here in this driver and in usb core.
 		 */
 		udev->quirks |= USB_QUIRK_RESET_RESUME;
+	} else if (xpad->xtype == XTYPE_XBOXONE && !xpad->delay_init) {
+		error = xpadone_start_identify(xpad);
+		if (error) {
+			xpad_deinit_input(xpad);
+			xpad_stop_output(xpad);
+			goto err_deinit_output;
+		}
 	} else {
 		error = xpad_init_input(xpad);
 		if (error)
@@ -2249,6 +2742,8 @@ static void xpad_disconnect(struct usb_interface *intf)
 
 	if (xpad->xtype == XTYPE_XBOX360W)
 		xpad360w_stop_input(xpad);
+	else if (xpad->xtype == XTYPE_XBOXONE)
+		xpadone_cancel_identify(xpad);
 
 	xpad_deinit_input(xpad);
 
@@ -2291,10 +2786,16 @@ static int xpad_suspend(struct usb_interface *intf, pm_message_t message)
 		if (auto_poweroff && xpad->pad_present)
 			xpad360w_poweroff_controller(xpad);
 	} else {
-		guard(mutex)(&input->mutex);
+		if (xpad->xtype == XTYPE_XBOXONE)
+			xpadone_cancel_identify(xpad);
 
-		if (input_device_enabled(input))
-			xpad_stop_input(xpad);
+		input = xpad->dev;
+		if (xpad->input_created) {
+			guard(mutex)(&input->mutex);
+
+			if (input_device_enabled(input))
+				xpad_stop_input(xpad);
+		}
 	}
 
 	xpad_stop_output(xpad);
@@ -2310,6 +2811,9 @@ static int xpad_resume(struct usb_interface *intf)
 	xpad->delayed_init_done = false;
 	if (xpad->xtype == XTYPE_XBOX360W)
 		return xpad360w_start_input(xpad);
+
+	if (xpad->xtype == XTYPE_XBOXONE && !xpad->input_created)
+		return xpadone_start_identify(xpad);
 
 	guard(mutex)(&input->mutex);
 
