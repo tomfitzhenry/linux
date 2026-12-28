@@ -422,4 +422,15 @@ config JOYSTICK_SEESAW
 	  To compile this driver as a module, choose M here: the module will be
 	  called adafruit-seesaw.
 
+config JOYSTICK_XPAD_KUNIT_TEST
+	tristate "KUnit tests for Xbox gamepad GIP metadata helpers" if !KUNIT_ALL_TESTS
+	depends on JOYSTICK_XPAD && KUNIT
+	default KUNIT_ALL_TESTS
+	help
+	  Build KUnit tests for Xbox One GIP wire framing, fragment reassembly,
+	  and IDENTIFY DeviceMetadata parsing in xpad without requiring USB
+	  hardware.
+
+	  If unsure, say N.
+
 endif

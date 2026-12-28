@@ -27,6 +27,7 @@
  *  - Pekka Pöyry (quantus) - Xbox One controller reverse-engineering
  */
 
+#include <kunit/visibility.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/build_bug.h>
@@ -42,6 +43,8 @@
 #include <linux/usb/input.h>
 #include <linux/usb/quirks.h>
 #include <linux/uuid.h>
+
+#include "xpad-gip.h"
 
 #define XPAD_PKT_LEN 64
 
@@ -617,28 +620,6 @@ struct xboxone_init_packet {
  * - https://github.com/xpadneo/gip-dissector/blob/main/src/gip-dissector.lua
  * - https://github.com/medusalix/xone/blob/master/bus/protocol.c
  */
-#define GIP_CMD_ACK      0x01
-#define GIP_CMD_ANNOUNCE 0x02
-#define GIP_CMD_IDENTIFY 0x04
-#define GIP_CMD_POWER    0x05
-#define GIP_CMD_AUTHENTICATE 0x06
-#define GIP_CMD_VIRTUAL_KEY  0x07
-#define GIP_CMD_RUMBLE   0x09
-#define GIP_CMD_LED      0x0a
-#define GIP_CMD_FIRMWARE 0x0c
-#define GIP_CMD_INPUT    0x20
-
-#define GIP_SEQ0 0x00
-
-#define GIP_OPT_CLIENT_MASK 0x07
-#define GIP_OPT_ACK      0x10
-#define GIP_OPT_INTERNAL 0x20
-#define GIP_OPT_INIT_FRAG 0x40
-#define GIP_OPT_FRAGMENT 0x80
-
-#define GIP_HDR_LEN      4
-#define GIP_ACK_PKT_LEN  13
-#define GIP_MAX_RX_SIZE  4096
 #define GIP_CMD_CLASS_MASK GENMASK(7, 5)
 #define GIP_FRAG_MATCH_FLAGS (GIP_OPT_INTERNAL | GIP_OPT_CLIENT_MASK)
 #define XPADONE_IDENTIFY_TIMEOUT_MS 500
@@ -774,43 +755,6 @@ struct xpad_output_packet {
 #define XPAD_NUM_OUT_PACKETS	(1 + \
 				 IS_ENABLED(CONFIG_JOYSTICK_XPAD_FF) + \
 				 IS_ENABLED(CONFIG_JOYSTICK_XPAD_LEDS))
-
-/* [MS-GIPUSB] section 2.2.10 (Message Header) */
-struct xpad_gip_frame {
-	u8 msg_type;
-	u8 flags;
-	u8 seq;
-	u32 tlo;
-	const u8 *payload;
-	size_t payload_len;
-};
-
-/* [MS-GIPUSB] section 2.2.2 (DeviceMetadata) */
-struct xpad_gip_meta {
-	bool has_share;
-	bool has_dli;
-};
-
-/* [MS-GIPUSB] section 3.1.5.2 (Reliable Large Message Transmission ACK) */
-struct xpad_gip_ack {
-	bool send;
-	u8 seq;
-	u8 msg_type;
-	u8 flags;
-	u32 offset;
-	u16 remaining;
-};
-
-/* [MS-GIPUSB] section 3.1.5.2 (Reliable Large Message Transmission) */
-struct xpad_gip_rx_frag {
-	bool active;
-	u8 msg_type;
-	u8 flags;
-	u8 seq;
-	u32 total_len;
-	u32 received;
-	u8 *buf;
-};
 
 struct usb_xpad {
 	struct input_dev *dev;		/* input device interface */
@@ -2179,8 +2123,8 @@ static int xpad_gip_decode_varint(const u8 *buf, size_t len, u32 *val)
 	return -EINVAL;
 }
 
-static int xpad_gip_next_frame(const u8 *buf, size_t len, size_t *pos,
-			       struct xpad_gip_frame *frame)
+VISIBLE_IF_KUNIT int xpad_gip_next_frame(const u8 *buf, size_t len, size_t *pos,
+					 struct xpad_gip_frame *frame)
 {
 	u32 payload_len, tlo = 0;
 	u8 msg_type, flags, seq;
@@ -2227,6 +2171,7 @@ static int xpad_gip_next_frame(const u8 *buf, size_t len, size_t *pos,
 	*pos = cur + payload_len;
 	return 1;
 }
+EXPORT_SYMBOL_IF_KUNIT(xpad_gip_next_frame);
 
 static void xpad_gip_reset_rx_frag(struct xpad_gip_rx_frag *frag)
 {
@@ -2249,10 +2194,10 @@ static void xpad_gip_queue_ack(struct xpad_gip_ack *ack, u8 seq, u8 msg_type,
 	ack->remaining = total_len - offset;
 }
 
-static bool xpad_gip_reassemble_fragment(struct xpad_gip_rx_frag *frag,
-					 const struct xpad_gip_frame *frame,
-					 struct xpad_gip_ack *ack,
-					 u32 *completed_len)
+VISIBLE_IF_KUNIT bool
+xpad_gip_reassemble_fragment(struct xpad_gip_rx_frag *frag,
+			     const struct xpad_gip_frame *frame,
+			     struct xpad_gip_ack *ack, u32 *completed_len)
 {
 	memset(ack, 0, sizeof(*ack));
 
@@ -2338,9 +2283,10 @@ static bool xpad_gip_reassemble_fragment(struct xpad_gip_rx_frag *frag,
 
 	return false;
 }
+EXPORT_SYMBOL_IF_KUNIT(xpad_gip_reassemble_fragment);
 
-static bool xpad_gip_parse_metadata(const u8 *meta, size_t len,
-				    struct xpad_gip_meta *info)
+VISIBLE_IF_KUNIT bool xpad_gip_parse_metadata(const u8 *meta, size_t len,
+					      struct xpad_gip_meta *info)
 {
 	struct xpad_gip_meta_hdr hdr;
 	struct xpad_gip_dev_meta_hdr dev_hdr;
@@ -2395,6 +2341,7 @@ static bool xpad_gip_parse_metadata(const u8 *meta, size_t len,
 
 	return true;
 }
+EXPORT_SYMBOL_IF_KUNIT(xpad_gip_parse_metadata);
 
 static int xpadone_send_ack(struct usb_xpad *xpad, u8 seq, u8 msg_type,
 			    u8 flags, u32 offset, u16 remaining)
