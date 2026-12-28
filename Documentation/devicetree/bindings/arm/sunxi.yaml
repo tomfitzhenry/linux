@@ -76,6 +76,11 @@ properties:
           - const: anbernic,rg35xx-sp
           - const: allwinner,sun50i-h700
 
+      - description: Anbernic RG40XX H
+        items:
+          - const: anbernic,rg40xx-h
+          - const: allwinner,sun50i-h700
+
       - description: Amarula A64 Relic
         items:
           - const: amarula,a64-relic

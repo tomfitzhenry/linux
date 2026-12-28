@@ -444,6 +444,12 @@
 			};
 
 			/omit-if-no-ref/
+			uart5_ph_pins: uart5-ph-pins {
+				pins = "PH2", "PH3";
+				function = "uart5";
+			};
+
+			/omit-if-no-ref/
 			x32clk_fanout_pin: x32clk-fanout-pin {
 				pins = "PG10";
 				function = "clock";
