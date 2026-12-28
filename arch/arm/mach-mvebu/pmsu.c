@@ -31,6 +31,7 @@
 #include <linux/smp.h>
 #include <asm/cacheflush.h>
 #include <asm/cp15.h>
+#include <asm/outercache.h>
 #include <asm/smp_scu.h>
 #include <asm/smp_plat.h>
 #include <asm/suspend.h>
@@ -357,6 +358,8 @@ void mvebu_v7_pmsu_idle_exit(void)
 	writel(reg, pmsu_mp_base + PMSU_STATUS_AND_MASK(hw_cpu));
 }
 
+static bool armada_370_l2_resume;
+
 static int mvebu_v7_cpu_pm_notify(struct notifier_block *self,
 				    unsigned long action, void *hcpu)
 {
@@ -364,6 +367,8 @@ static int mvebu_v7_cpu_pm_notify(struct notifier_block *self,
 		unsigned int hw_cpu = cpu_logical_map(smp_processor_id());
 		mvebu_pmsu_set_cpu_boot_addr(hw_cpu, mvebu_cpu_resume);
 	} else if (action == CPU_PM_EXIT) {
+		if (armada_370_l2_resume)
+			outer_resume();
 		mvebu_v7_pmsu_idle_exit();
 	}
 
@@ -412,6 +417,7 @@ static __init int armada_370_cpuidle_init(void)
 				 redirect_reg);
 
 	mvebu_cpu_resume = armada_370_xp_cpu_resume;
+	armada_370_l2_resume = true;
 	mvebu_v7_cpuidle_device.dev.platform_data = armada_370_xp_cpu_suspend;
 	mvebu_v7_cpuidle_device.name = "cpuidle-armada-370";
 
