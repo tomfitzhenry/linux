@@ -37,6 +37,12 @@ properties:
               - thingyjp,breadbee # thingy.jp BreadBee
           - const: mstar,infinity3
 
+      - description: infinity6b0 boards
+        items:
+          - enum:
+              - tplink,tapo-c212-v2 # TP-Link Tapo C212 v2
+          - const: mstar,infinity6b0
+
       - description: mercury5 boards
         items:
           - enum:
