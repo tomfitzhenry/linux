@@ -1,0 +1,83 @@
+name: Integrate & verify
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+    branches:
+      - local-ci
+      - lab/integration
+      - "dts/**"
+      - "soc/**"
+      - "drv/**"
+      - "feat/**"
+      - "fix/**"
+      - "local-*"
+  push:
+    branches:
+      - local-ci
+      - "dts/**"
+      - "soc/**"
+      - "drv/**"
+      - "feat/**"
+      - "fix/**"
+      - "local-*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: integrate-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
+
+jobs:
+  integrate-and-verify:
+    name: integrate-and-verify
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'closed' || github.event.pull_request.merged == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: local-ci
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@v22
+
+      - name: Nix cache
+        uses: Mic92/hestia@v3
+
+      - name: Fetch all origin branches and tags
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --tags --prune origin "+refs/heads/*:refs/remotes/origin/*"
+
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            HEAD_BRANCH="${{ github.head_ref }}"
+            git fetch origin "${{ github.event.pull_request.head.sha }}"
+            git update-ref "refs/heads/$HEAD_BRANCH" "${{ github.event.pull_request.head.sha }}"
+          elif [ "${{ github.ref_name }}" != "local-ci" ]; then
+            git update-ref "refs/heads/${{ github.ref_name }}" "${{ github.sha }}"
+          fi
+
+      - name: Integrate branches into lab/integration
+        run: |
+          EXTRA_ARGS=()
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            EXTRA_ARGS+=(--extra-branch "${{ github.head_ref }}")
+          fi
+          nix flake check path:./ci -L
+          nix develop path:./ci#default --command ./ci/integrate.py apply "${EXTRA_ARGS[@]}"
+
+      - name: Build custom DTBs, drivers, and run QEMU boot test
+        run: |
+          git checkout lab/integration
+          nix develop path:./ci#default --command ./ci/verify-kernel.sh
+
+      - name: Push lab/integration branch
+        if: ${{ github.event_name != 'pull_request' || github.event.pull_request.merged == true }}
+        run: |
+          git push --atomic --force origin \
+            refs/heads/lab/integration:refs/heads/lab/integration
