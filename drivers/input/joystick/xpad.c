@@ -638,7 +638,10 @@ struct xboxone_init_packet {
  * payload specific defines
  */
 #define GIP_PWR_ON 0x00
+#define GIP_LED_OFF 0x00
 #define GIP_LED_ON 0x01
+#define GIP_LED_INIT_BRIGHTNESS 0x14
+#define GIP_LED_MAX_BRIGHTNESS 47
 
 #define GIP_MOTOR_R  BIT(0)
 #define GIP_MOTOR_L  BIT(1)
@@ -691,8 +694,10 @@ static const u8 xboxone_hori_ack_id[] = {
  * start sending input reports, including most (all?) of the PDP. These pads
  * include: (0x0e6f:0x02ab), (0x0e6f:0x02a4), (0x0e6f:0x02a6).
  */
-static const u8 xboxone_led_on[] = { GIP_CMD_LED, GIP_OPT_INTERNAL, GIP_SEQ0,
-GIP_PL_LEN(3), 0x00, GIP_LED_ON, 0x14 };
+static const u8 xboxone_led_on[] = {
+	GIP_CMD_LED, GIP_OPT_INTERNAL, GIP_SEQ0, GIP_PL_LEN(3),
+	0x00, GIP_LED_ON, GIP_LED_INIT_BRIGHTNESS
+};
 
 /*
  * This packet is required for most (all?) of the PDP pads to start
@@ -1652,7 +1657,7 @@ static int xpad_init_ff(struct usb_xpad *xpad) { return 0; }
 static DEFINE_IDA(xpad_pad_seq);
 
 struct xpad_led {
-	char name[16];
+	char name[32];
 	struct led_classdev led_cdev;
 	struct usb_xpad *xpad;
 };
@@ -1734,14 +1739,35 @@ static void xpad_led_set(struct led_classdev *led_cdev,
 	xpad_send_led_command(xpad_led->xpad, value);
 }
 
-static int xpad_led_probe(struct usb_xpad *xpad)
+static void xpadone_led_set(struct led_classdev *led_cdev,
+			    enum led_brightness value)
+{
+	struct xpad_led *xpad_led = container_of(led_cdev,
+						 struct xpad_led, led_cdev);
+	struct usb_xpad *xpad = xpad_led->xpad;
+	struct xpad_output_packet *packet =
+			&xpad->out_packets[XPAD_OUT_LED_IDX];
+
+	guard(spinlock_irqsave)(&xpad->odata_lock);
+
+	packet->data[0] = GIP_CMD_LED;
+	packet->data[1] = GIP_OPT_INTERNAL;
+	packet->data[2] = xpad->odata_serial++;
+	packet->data[3] = GIP_PL_LEN(3);
+	packet->data[4] = 0x00;
+	packet->data[5] = value ? GIP_LED_ON : GIP_LED_OFF;
+	packet->data[6] = value;
+	packet->len = 7;
+	packet->pending = true;
+
+	xpad_try_sending_next_out_packet(xpad);
+}
+
+static int xpad360_led_probe(struct usb_xpad *xpad)
 {
 	struct xpad_led *led;
 	struct led_classdev *led_cdev;
 	int error;
-
-	if (xpad->xtype != XTYPE_XBOX360 && xpad->xtype != XTYPE_XBOX360W)
-		return 0;
 
 	xpad->led = led = kzalloc_obj(*led);
 	if (!led)
@@ -1777,13 +1803,59 @@ err_free_mem:
 	return error;
 }
 
+static int xpadone_led_probe(struct usb_xpad *xpad)
+{
+	struct xpad_led *led;
+	struct led_classdev *led_cdev;
+	int error;
+
+	xpad->led = led = kzalloc_obj(*led);
+	if (!led)
+		return -ENOMEM;
+
+	snprintf(led->name, sizeof(led->name), "%s:white:status",
+		 dev_name(&xpad->dev->dev));
+	led->xpad = xpad;
+
+	led_cdev = &led->led_cdev;
+	led_cdev->name = led->name;
+	led_cdev->brightness_set = xpadone_led_set;
+	led_cdev->max_brightness = GIP_LED_MAX_BRIGHTNESS;
+	led_cdev->brightness = GIP_LED_INIT_BRIGHTNESS;
+	led_cdev->flags = LED_CORE_SUSPENDRESUME;
+
+	error = led_classdev_register(&xpad->intf->dev, led_cdev);
+	if (error) {
+		kfree(led);
+		xpad->led = NULL;
+		return error;
+	}
+
+	return 0;
+}
+
+static int xpad_led_probe(struct usb_xpad *xpad)
+{
+	switch (xpad->xtype) {
+	case XTYPE_XBOX360:
+	case XTYPE_XBOX360W:
+		return xpad360_led_probe(xpad);
+	case XTYPE_XBOXONE:
+		return xpadone_led_probe(xpad);
+	default:
+		return 0;
+	}
+}
+
 static void xpad_led_disconnect(struct usb_xpad *xpad)
 {
 	struct xpad_led *xpad_led = xpad->led;
 
 	if (xpad_led) {
 		led_classdev_unregister(&xpad_led->led_cdev);
-		ida_free(&xpad_pad_seq, xpad->pad_nr);
+		if (xpad->xtype == XTYPE_XBOX360 ||
+		    xpad->xtype == XTYPE_XBOX360W)
+			ida_free(&xpad_pad_seq, xpad->pad_nr);
 		kfree(xpad_led);
 	}
 }
