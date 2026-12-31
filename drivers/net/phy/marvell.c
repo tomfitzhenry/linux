@@ -142,6 +142,7 @@
 #define MII_88E1318S_PHY_MSCR1_PAD_ODD	BIT(6)
 
 #define MII_88E1318S_PHY_LED_FUNC		0x10
+#define MII_88E1318S_PHY_LED_FUNC_LED2_MASK	GENMASK(11, 8)
 #define MII_88E1318S_PHY_LED_FUNC_OFF		(0x8)
 #define MII_88E1318S_PHY_LED_FUNC_ON		(0x9)
 #define MII_88E1318S_PHY_LED_FUNC_HI_Z		(0xa)
@@ -352,6 +353,7 @@ struct marvell_priv {
 	s8 pair;
 	u8 vct_phase;
 	bool wol_enabled;
+	u8 wol_saved_led2_func;
 };
 
 static int marvell_read_page(struct phy_device *phydev)
@@ -2020,6 +2022,7 @@ static int m88e1318_set_wol(struct phy_device *phydev,
 			    struct ethtool_wolinfo *wol)
 {
 	struct marvell_priv *priv = phydev->priv;
+	bool was_enabled = priv->wol_enabled;
 	int err = 0, oldpage;
 
 	oldpage = phy_save_page(phydev);
@@ -2053,11 +2056,40 @@ static int m88e1318_set_wol(struct phy_device *phydev,
 		if (err < 0)
 			goto error;
 
+		if (!was_enabled) {
+			err = __phy_read(phydev, MII_88E1318S_PHY_LED_FUNC);
+			if (err < 0)
+				goto error;
+
+			priv->wol_saved_led2_func =
+				FIELD_GET(MII_88E1318S_PHY_LED_FUNC_LED2_MASK,
+					  err);
+		}
+
+		/* Force LED[2] off so Link/Activity does not drive the INTn pin */
+		err = __phy_modify(phydev, MII_88E1318S_PHY_LED_FUNC,
+				   MII_88E1318S_PHY_LED_FUNC_LED2_MASK,
+				   FIELD_PREP(MII_88E1318S_PHY_LED_FUNC_LED2_MASK,
+					      MII_88E1318S_PHY_LED_FUNC_OFF));
+		if (err < 0)
+			goto error;
+
 		/* Setup LED[2] as interrupt pin (active low) */
 		err = __phy_modify(phydev, MII_88E1318S_PHY_LED_TCR,
 				   MII_88E1318S_PHY_LED_TCR_FORCE_INT,
 				   MII_88E1318S_PHY_LED_TCR_INTn_ENABLE |
 				   MII_88E1318S_PHY_LED_TCR_INT_ACTIVE_LOW);
+		if (err < 0)
+			goto error;
+	} else if (was_enabled) {
+		err = marvell_write_page(phydev, MII_MARVELL_LED_PAGE);
+		if (err < 0)
+			goto error;
+
+		err = __phy_modify(phydev, MII_88E1318S_PHY_LED_FUNC,
+				   MII_88E1318S_PHY_LED_FUNC_LED2_MASK,
+				   FIELD_PREP(MII_88E1318S_PHY_LED_FUNC_LED2_MASK,
+					      priv->wol_saved_led2_func));
 		if (err < 0)
 			goto error;
 	}
